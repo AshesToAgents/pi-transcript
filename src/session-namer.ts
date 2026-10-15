@@ -1,12 +1,12 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { complete } from "@earendil-works/pi-ai/compat";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { AssistantMessage, Context } from "@earendil-works/pi-ai";
+import type { ExtensionAPI, ModelRegistry } from "@earendil-works/pi-coding-agent";
 import { DynamicBorder, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { type SelectItem, SelectList, Text } from "@earendil-works/pi-tui";
 import { buildTranscript, takeLast, type TranscriptMessage } from "./transcript.js";
 
-const SETTINGS_KEY = "sessionNamerModel";
+export const SETTINGS_KEY = "sessionNamerModel";
 export const SETTINGS_KEY_INTERVAL = "sessionNamerInterval";
 export const SETTINGS_KEY_MAX_WINDOW = "sessionNamerMaxWindow";
 
@@ -90,10 +90,10 @@ export function buildIncrementalPrompt(currentName: string, recentMessages: Tran
 	return prompt;
 }
 
-async function generateSessionName(
+export async function generateSessionName(
 	prompt: string,
-	modelRegistry: any,
-	extensions: { emit: (event: string, data: any) => void } | undefined,
+	modelRegistry: Pick<ModelRegistry, "find" | "streamSimple"> | undefined,
+	events: { emit: (event: string, data: any) => void } | undefined,
 ): Promise<string> {
 	const modelSpec = getConfiguredModel();
 	if (!modelSpec) throw new Error("No session namer model configured. Run /session-namer-model first.");
@@ -105,12 +105,10 @@ async function generateSessionName(
 	const model = modelRegistry?.find(provider, modelId);
 	if (!model) throw new Error(`Model not found: ${modelSpec}`);
 
-	const auth = await modelRegistry?.getApiKeyAndHeaders(model);
-	if (!auth?.ok || !auth.apiKey) throw new Error(`No API key for ${modelSpec}`);
-
-	const response = await complete(
-		model,
-		{
+	// streamSimple routes virtual models (e.g. aliases) to a physical model and
+	// resolves that provider's auth, baseUrl, and headers at request time.
+	const request = (): Promise<AssistantMessage> => {
+		const context: Context = {
 			messages: [
 				{
 					role: "user" as const,
@@ -118,43 +116,34 @@ async function generateSessionName(
 					timestamp: Date.now(),
 				},
 			],
-		},
-		{ apiKey: auth.apiKey, headers: auth.headers },
-	);
+		};
+		return modelRegistry!.streamSimple(model, context).result();
+	};
 
-	extensions?.emit("model:usage", {
-		provider: model.provider,
-		model: model.id,
-		input: response.usage?.input ?? 0,
-		output: response.usage?.output ?? 0,
-		cacheRead: response.usage?.cacheRead ?? 0,
-		cacheWrite: response.usage?.cacheWrite ?? 0,
-	});
-
-	const extractName = (resp: typeof response): string =>
-		resp.content
+	const extractName = (message: AssistantMessage): string =>
+		message.content
 			.filter((c): c is { type: "text"; text: string } => c.type === "text")
 			.map((c) => c.text)
 			.join("")
 			.trim();
 
-	let name = extractName(response);
-	if (!name) {
-		const retry = await complete(
-			model,
-			{
-				messages: [
-					{ role: "user" as const, content: [{ type: "text" as const, text: prompt }], timestamp: Date.now() },
-				],
-			},
-			{ apiKey: auth.apiKey, headers: auth.headers },
-		);
-		extensions?.emit("model:usage", {
-			provider: model.provider, model: model.id,
-			input: retry.usage?.input ?? 0, output: retry.usage?.output ?? 0,
-			cacheRead: retry.usage?.cacheRead ?? 0, cacheWrite: retry.usage?.cacheWrite ?? 0,
+	let name = "";
+	for (let attempt = 0; attempt < 2 && !name; attempt++) {
+		const response = await request();
+		if (response.stopReason === "error") {
+			throw new Error(response.errorMessage ?? `Naming request failed for ${modelSpec}`);
+		}
+		// Report usage for the physical model that served the request (the response
+		// names it, which differs from the configured spec for virtual models).
+		events?.emit("model:usage", {
+			provider: response.provider,
+			model: response.model,
+			input: response.usage?.input ?? 0,
+			output: response.usage?.output ?? 0,
+			cacheRead: response.usage?.cacheRead ?? 0,
+			cacheWrite: response.usage?.cacheWrite ?? 0,
 		});
-		name = extractName(retry);
+		name = extractName(response);
 	}
 
 	if (!name) throw new Error("Model returned empty response");

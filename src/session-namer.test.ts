@@ -89,7 +89,7 @@ describe("isRenameTurn (backoff schedule)", () => {
 	});
 });
 
-import { buildIncrementalPrompt, buildInitialPrompt } from "./session-namer.js";
+import { buildIncrementalPrompt, buildInitialPrompt, generateSessionName, SETTINGS_KEY } from "./session-namer.js";
 
 describe("lastScheduledTurn", () => {
 	it("returns 0 when turn count is below first threshold", () => {
@@ -142,5 +142,151 @@ describe("buildIncrementalPrompt", () => {
 		const prompt = buildIncrementalPrompt("Some name", []);
 		expect(prompt).toContain("primary focus");
 		expect(prompt).toContain("extend rather than replace");
+	});
+});
+
+describe("generateSessionName", () => {
+	let tmpDir: string;
+	let originalHome: string | undefined;
+
+	beforeEach(() => {
+		tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-namer-test-"));
+		originalHome = process.env.HOME;
+		process.env.HOME = tmpDir;
+		fs.mkdirSync(path.join(tmpDir, ".pi", "agent"), { recursive: true });
+	});
+
+	afterEach(() => {
+		process.env.HOME = originalHome;
+		fs.rmSync(tmpDir, { recursive: true, force: true });
+	});
+
+	function writeSettings(model: string): void {
+		fs.writeFileSync(
+			path.join(tmpDir, ".pi", "agent", "settings.json"),
+			JSON.stringify({ [SETTINGS_KEY]: model }),
+		);
+	}
+
+	function fakeMessage(overrides: Record<string, unknown> = {}): any {
+		return {
+			role: "assistant",
+			content: [{ type: "text", text: "Add DKIM validation to sender management" }],
+			api: "anthropic-messages",
+			provider: "zai",
+			model: "glm-5.3-flash",
+			usage: { input: 100, output: 20, cacheRead: 3, cacheWrite: 4 },
+			stopReason: "stop",
+			timestamp: Date.now(),
+			...overrides,
+		};
+	}
+
+	function fakeRegistry(responses: any[], model?: any) {
+		const streamCalls: { model: any; context: any }[] = [];
+		const findCalls: { provider: string; id: string }[] = [];
+		return {
+			streamCalls,
+			findCalls,
+			registry: {
+				find(provider: string, id: string) {
+				findCalls.push({ provider, id });
+				return model ?? { provider, id, api: "pi-virtual" };
+			},
+				streamSimple(m: any, context: any) {
+				streamCalls.push({ model: m, context });
+				const response = responses.length > 1 ? responses.shift() : responses[0];
+				return { result: async () => response };
+			},
+			} as any,
+		};
+	}
+
+	function fakeEvents() {
+		const emitted: { event: string; data: any }[] = [];
+		return { emitted, events: { emit: (event: string, data: any) => emitted.push({ event, data }) } };
+	}
+
+	it("streams the configured model through streamSimple", async () => {
+		writeSettings("aliases/bla");
+		const { registry, streamCalls, findCalls } = fakeRegistry([fakeMessage()]);
+		const { events } = fakeEvents();
+
+		const name = await generateSessionName("prompt", registry, events);
+
+		expect(name).toBe("Add DKIM validation to sender management");
+		expect(findCalls).toEqual([{ provider: "aliases", id: "bla" }]);
+		expect(streamCalls).toHaveLength(1);
+		expect(streamCalls[0].model.provider).toBe("aliases");
+		expect(streamCalls[0].context.messages).toHaveLength(1);
+		expect(streamCalls[0].context.messages[0].content[0].text).toBe("prompt");
+	});
+
+	it("emits model:usage with the physical model from the response", async () => {
+		writeSettings("aliases/bla");
+		const { registry } = fakeRegistry([
+			fakeMessage({ provider: "zai", model: "glm-5.3-flash", usage: { input: 11, output: 7, cacheRead: 2, cacheWrite: 1 } }),
+		]);
+		const { emitted, events } = fakeEvents();
+
+		await generateSessionName("prompt", registry, events);
+
+		expect(emitted).toEqual([
+			{
+				event: "model:usage",
+				data: { provider: "zai", model: "glm-5.3-flash", input: 11, output: 7, cacheRead: 2, cacheWrite: 1 },
+			},
+		]);
+	});
+
+	it("retries once on an empty response and reports both usages", async () => {
+		writeSettings("zai/glm-5.3");
+		const { registry } = fakeRegistry([
+			fakeMessage({ content: [{ type: "thinking", thinking: "hm" }], usage: { input: 5, output: 0 } }),
+			fakeMessage({ content: [{ type: "text", text: "  Fix turn counter off-by-one  " }], usage: { input: 9, output: 2 } }),
+		]);
+		const { emitted, events } = fakeEvents();
+
+		const name = await generateSessionName("prompt", registry, events);
+
+		expect(name).toBe("Fix turn counter off-by-one");
+		expect(emitted.map((e) => e.data.input)).toEqual([5, 9]);
+	});
+
+	it("throws the response error message when the request fails", async () => {
+		writeSettings("aliases/bla");
+		const { registry } = fakeRegistry([
+			fakeMessage({ stopReason: "error", errorMessage: "No API key found for \"zai\"" }),
+		]);
+		const { events } = fakeEvents();
+
+		await expect(generateSessionName("prompt", registry, events)).rejects.toThrow(
+			'No API key found for "zai"',
+		);
+	});
+
+	it("throws when the configured model is not in the registry", async () => {
+		writeSettings("aliases/missing");
+		const missing = { find: () => undefined, streamSimple: () => ({ result: async () => fakeMessage() }) } as any;
+		const { events } = fakeEvents();
+
+		await expect(generateSessionName("prompt", missing, events)).rejects.toThrow("Model not found: aliases/missing");
+	});
+
+	it("throws when both attempts return no text", async () => {
+		writeSettings("zai/glm-5.3");
+		const { registry } = fakeRegistry([fakeMessage({ content: [] }), fakeMessage({ content: [] })]);
+		const { events } = fakeEvents();
+
+		await expect(generateSessionName("prompt", registry, events)).rejects.toThrow("Model returned empty response");
+	});
+
+	it("throws when no model is configured", async () => {
+		const { registry } = fakeRegistry([fakeMessage()]);
+		const { events } = fakeEvents();
+
+		await expect(generateSessionName("prompt", registry, events)).rejects.toThrow(
+			"No session namer model configured",
+		);
 	});
 });

@@ -35,7 +35,7 @@ Renames the current session. Pass a name as an argument, or run it without args 
 
 ### `/session-namer-model`
 
-Configures which model generates session names. Presents an interactive model picker with type-to-filter. Select `(disable)` to turn off auto-naming.
+Configures which model generates session names. Presents an interactive model picker with type-to-filter. Select `(disable)` to turn off auto-naming. Virtual models (e.g. aliases from a model-alias extension) are supported: they are routed to their physical target per request, with authentication resolved for that target provider.
 
 ### Configuration
 
