@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { AssistantMessage, Context } from "@earendil-works/pi-ai";
+import type { AssistantMessage, Context, Usage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ModelRegistry } from "@earendil-works/pi-coding-agent";
 import { DynamicBorder, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { type SelectItem, SelectList, Text } from "@earendil-works/pi-tui";
@@ -94,6 +94,7 @@ export async function generateSessionName(
 	prompt: string,
 	modelRegistry: Pick<ModelRegistry, "find" | "streamSimple"> | undefined,
 	events: { emit: (event: string, data: any) => void } | undefined,
+	onUsage?: (report: { provider: string; model: string; usage: Usage }) => void,
 ): Promise<string> {
 	const modelSpec = getConfiguredModel();
 	if (!modelSpec) throw new Error("No session namer model configured. Run /session-namer-model first.");
@@ -143,6 +144,10 @@ export async function generateSessionName(
 			cacheRead: response.usage?.cacheRead ?? 0,
 			cacheWrite: response.usage?.cacheWrite ?? 0,
 		});
+		// pi 1.8.0+: record naming usage in the session's cost and session stats.
+		if (response.usage) {
+			onUsage?.({ provider: response.provider, model: response.model, usage: response.usage });
+		}
 		name = extractName(response);
 	}
 
@@ -183,6 +188,17 @@ export function lastScheduledTurn(turnCount: number, interval: number, maxWindow
 }
 
 export function registerSessionNamer(pi: ExtensionAPI) {
+	// pi 1.8.0+: record naming-model usage in the session's cost and session stats
+	// (footer and /session). Best-effort: shutdown-time naming may run while the
+	// session is being torn down.
+	const recordUsage = (report: { provider: string; model: string; usage: Usage }) => {
+		try {
+			pi.appendUsage({ kind: "session-namer", provider: report.provider, model: report.model, usage: report.usage });
+		} catch {
+			// Usage stats unavailable; naming usage stays uncounted.
+		}
+	};
+
 	let namingInProgress = false;
 	let namingPromise: Promise<void> | undefined;
 	let assistantTurnCount = 0;
@@ -323,7 +339,7 @@ export function registerSessionNamer(pi: ExtensionAPI) {
 
 			try {
 				const prompt = buildInitialPrompt(transcript);
-				const generated = await generateSessionName(prompt, ctx.modelRegistry, pi.events);
+				const generated = await generateSessionName(prompt, ctx.modelRegistry, pi.events, recordUsage);
 				pi.setSessionName(generated);
 				ctx.ui.notify(`Session renamed: ${generated}`, "info");
 			} catch (e: any) {
@@ -364,7 +380,7 @@ export function registerSessionNamer(pi: ExtensionAPI) {
 				}
 				lastRenameTurn = assistantTurnCount;
 
-				const name = await generateSessionName(prompt, ctx.modelRegistry, pi.events);
+				const name = await generateSessionName(prompt, ctx.modelRegistry, pi.events, recordUsage);
 				if (name) pi.setSessionName(name);
 			} catch {
 				// naming failed silently
@@ -396,7 +412,7 @@ export function registerSessionNamer(pi: ExtensionAPI) {
 		process.stdout.write("Generating session name...\n");
 		try {
 			const prompt = buildInitialPrompt(transcript);
-			const name = await generateSessionName(prompt, ctx.modelRegistry, pi.events);
+			const name = await generateSessionName(prompt, ctx.modelRegistry, pi.events, recordUsage);
 			if (name) pi.setSessionName(name);
 		} catch {
 			// naming failed silently, session keeps default name

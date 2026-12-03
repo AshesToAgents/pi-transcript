@@ -239,6 +239,21 @@ describe("generateSessionName", () => {
 		]);
 	});
 
+	it("reports usage through onUsage with the physical model from the response", async () => {
+		writeSettings("aliases/bla");
+		const { registry } = fakeRegistry([
+			fakeMessage({ usage: { input: 11, output: 7, cacheRead: 2, cacheWrite: 1 } }),
+		]);
+		const { events } = fakeEvents();
+		const reported: any[] = [];
+
+		await generateSessionName("prompt", registry, events, (r) => reported.push(r));
+
+		expect(reported).toEqual([
+			{ provider: "zai", model: "glm-5.3-flash", usage: { input: 11, output: 7, cacheRead: 2, cacheWrite: 1 } },
+		]);
+	});
+
 	it("retries once on an empty response and reports both usages", async () => {
 		writeSettings("zai/glm-5.3");
 		const { registry } = fakeRegistry([
