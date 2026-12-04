@@ -183,7 +183,7 @@ describe("generateSessionName", () => {
 	}
 
 	function fakeRegistry(responses: any[], model?: any) {
-		const streamCalls: { model: any; context: any }[] = [];
+		const streamCalls: { model: any; context: any; options: any }[] = [];
 		const findCalls: { provider: string; id: string }[] = [];
 		return {
 			streamCalls,
@@ -193,8 +193,8 @@ describe("generateSessionName", () => {
 				findCalls.push({ provider, id });
 				return model ?? { provider, id, api: "pi-virtual" };
 			},
-				streamSimple(m: any, context: any) {
-				streamCalls.push({ model: m, context });
+				streamSimple(m: any, context: any, options?: any) {
+				streamCalls.push({ model: m, context, options });
 				const response = responses.length > 1 ? responses.shift() : responses[0];
 				return { result: async () => response };
 			},
@@ -220,6 +220,16 @@ describe("generateSessionName", () => {
 		expect(streamCalls[0].model.provider).toBe("aliases");
 		expect(streamCalls[0].context.messages).toHaveLength(1);
 		expect(streamCalls[0].context.messages[0].content[0].text).toBe("prompt");
+	});
+
+	it("forwards the session id so OpenCode requests carry x-opencode-session", async () => {
+		writeSettings("aliases/bla");
+		const { registry, streamCalls } = fakeRegistry([fakeMessage()]);
+		const { events } = fakeEvents();
+
+		await generateSessionName("prompt", registry, events, undefined, "session-123");
+
+		expect(streamCalls[0].options?.sessionId).toBe("session-123");
 	});
 
 	it("emits model:usage with the physical model from the response", async () => {

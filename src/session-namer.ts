@@ -95,6 +95,9 @@ export async function generateSessionName(
 	modelRegistry: Pick<ModelRegistry, "find" | "streamSimple"> | undefined,
 	events: { emit: (event: string, data: any) => void } | undefined,
 	onUsage?: (report: { provider: string; model: string; usage: Usage }) => void,
+	// pi's agent loop passes the session id the same way; pi-ai turns it into
+	// provider session headers (e.g. OpenCode's required x-opencode-session).
+	sessionId?: string,
 ): Promise<string> {
 	const modelSpec = getConfiguredModel();
 	if (!modelSpec) throw new Error("No session namer model configured. Run /session-namer-model first.");
@@ -118,7 +121,7 @@ export async function generateSessionName(
 				},
 			],
 		};
-		return modelRegistry!.streamSimple(model, context).result();
+		return modelRegistry!.streamSimple(model, context, { sessionId }).result();
 	};
 
 	const extractName = (message: AssistantMessage): string =>
@@ -339,7 +342,9 @@ export function registerSessionNamer(pi: ExtensionAPI) {
 
 			try {
 				const prompt = buildInitialPrompt(transcript);
-				const generated = await generateSessionName(prompt, ctx.modelRegistry, pi.events, recordUsage);
+				const generated = await generateSessionName(
+					prompt, ctx.modelRegistry, pi.events, recordUsage, ctx.sessionManager.getSessionId(),
+				);
 				pi.setSessionName(generated);
 				ctx.ui.notify(`Session renamed: ${generated}`, "info");
 			} catch (e: any) {
@@ -380,7 +385,9 @@ export function registerSessionNamer(pi: ExtensionAPI) {
 				}
 				lastRenameTurn = assistantTurnCount;
 
-				const name = await generateSessionName(prompt, ctx.modelRegistry, pi.events, recordUsage);
+				const name = await generateSessionName(
+					prompt, ctx.modelRegistry, pi.events, recordUsage, ctx.sessionManager.getSessionId(),
+				);
 				if (name) pi.setSessionName(name);
 			} catch {
 				// naming failed silently
@@ -412,7 +419,9 @@ export function registerSessionNamer(pi: ExtensionAPI) {
 		process.stdout.write("Generating session name...\n");
 		try {
 			const prompt = buildInitialPrompt(transcript);
-			const name = await generateSessionName(prompt, ctx.modelRegistry, pi.events, recordUsage);
+			const name = await generateSessionName(
+				prompt, ctx.modelRegistry, pi.events, recordUsage, ctx.sessionManager.getSessionId(),
+			);
 			if (name) pi.setSessionName(name);
 		} catch {
 			// naming failed silently, session keeps default name
